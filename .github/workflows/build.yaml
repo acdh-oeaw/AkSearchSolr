@@ -2,14 +2,20 @@ name: test
 
 on:
   push:
-    branches: [main, dev, vufind10, vufind11]
+    branches: [vufind11]
   workflow_dispatch: ~
 
+concurrency:
+  group: rancher-vufind11-${{ github.repository }}
+  cancel-in-progress: false
+
 env:
+  NAMESPACE: vufind11
   WORKLOAD: solr
 
 jobs:
   buildAndTest:
+    if: github.ref == 'refs/heads/vufind11'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -18,7 +24,7 @@ jobs:
         # https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions#setting-an-environment-variable
         TAG=${GITHUB_REF##*/}
         echo "TAG=$TAG" >> $GITHUB_ENV
-        echo "DATETAG=`date +%Y%m%d%H%M`" >> $GITHUB_ENV
+        echo "DATETAG=$(date -u +%Y%m%d%H%M)-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> $GITHUB_ENV
         echo "IMAGE=acdhch/aksearch-$WORKLOAD" >> $GITHUB_ENV
     - name: build
       run: docker build -t $IMAGE:$TAG --label "buildUrl=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" .
@@ -27,42 +33,52 @@ jobs:
     - name: run
       run: |
         docker run --name aksearch-solr -d -p 8983:8983 -v "$PWD/.github/workflows/marc.xml:/marc/marc.xml" acdhch/aksearch-solr:$TAG
-        sleep 5
-        curl -i -I http://127.0.0.1:8983/solr/
+        for attempt in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:8983/solr/biblio/admin/ping >/dev/null; then exit 0; fi
+          sleep 2
+        done
+        docker logs aksearch-solr
+        exit 1
     - name: import
-      run: docker exec -t aksearch-solr bash -c 'cd /opt/vufind && ./import-marc.sh /marc/marc.xml'
+      run: docker exec aksearch-solr bash -c 'cd /opt/vufind && ./import-marc.sh /marc/marc.xml'
     - name: verify indexed records
       run: |
         curl -fsS 'http://127.0.0.1:8983/solr/biblio/select?q=*:*&rows=0' |
           jq -e '.response.numFound > 0'
     - name: batch-import
-      run: docker exec -t aksearch-solr bash -c 'cd /opt/vufind && harvest/batch-import-marc.sh -m -d -z /marc'
-    - uses: docker/login-action@v1
-      if: github.ref_name != 'vufind11'
+      run: docker exec aksearch-solr bash -c 'cd /opt/vufind && harvest/batch-import-marc.sh -m -d -z /marc'
+    - uses: docker/login-action@v3
       with:
         username: zozlak
         password: ${{ secrets.DOCKERHUBTOKEN }}
     - name: docker push
-      if: github.ref_name != 'vufind11'
       run: |
-        docker push $IMAGE:$TAG
-
-        docker tag $IMAGE:$TAG $IMAGE:$DATETAG
-        docker push $IMAGE:$DATETAG
-
-        if [ "$TAG" == "main" ] ; then
-            docker tag $IMAGE:$TAG $IMAGE:latest
-            docker push $IMAGE:latest
-        fi
+        docker tag "$IMAGE:$TAG" "$IMAGE:$DATETAG"
+        docker push "$IMAGE:$DATETAG"
+        docker push "$IMAGE:$TAG"
     - name: redeploy
-      if: github.ref_name != 'vufind11'
+      shell: bash
+      env:
+        RANCHER_TOKEN: ${{ secrets.RANCHER_TOKEN }}
       run: |
-        NMSP=oeaw-resources-dev
-        # yes, fv10 is a typo but recreating a namespace in rancher is too much work to fix it
-        if [ "$TAG" == "vufind10" ] ; then NMSP=oeaw-resources-fv10 ; fi
-        if [ "$TAG" == "main" ] ; then NMSP=oeaw-resources ; fi
-
-        curl -H "Authorization: Bearer ${{ secrets.RANCHER_TOKEN }}" "https://rancher.acdh-dev.oeaw.ac.at/k8s/clusters/c-m-6hwgqq2g/v1/apps.deployments/$NMSP/$WORKLOAD" > /tmp/workload.json
-        sed -i -E "s|\"image\":\"[^\"]+\"|\"image\":\"$IMAGE:$DATETAG\"|g" /tmp/workload.json
-        curl -i -H "Authorization: Bearer ${{ secrets.RANCHER_TOKEN }}" -X PUT "https://rancher.acdh-dev.oeaw.ac.at/k8s/clusters/c-m-6hwgqq2g/v1/apps.deployments/$NMSP/$WORKLOAD" -H 'Content-Type: application/json' --data-binary @/tmp/workload.json
-
+        endpoint="https://rancher.acdh-dev.oeaw.ac.at/k8s/clusters/c-m-6hwgqq2g/apis/apps/v1/namespaces/$NAMESPACE/deployments/$WORKLOAD?timeout=30s"
+        rancher_api() {
+          curl --fail --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $RANCHER_TOKEN" -H 'Cache-Control: no-cache' "$@" "$endpoint"
+        }
+        replicas=$(rancher_api | jq -er '.spec.replicas | if . == 0 then 1 else . end')
+        patch=$(jq -nc --arg name "$WORKLOAD" --arg image "$IMAGE:$DATETAG" --argjson replicas "$replicas" \
+          '{spec:{replicas:$replicas,template:{spec:{containers:[{name:$name,image:$image}]}}}}')
+        generation=$(rancher_api -X PATCH -H 'Content-Type: application/strategic-merge-patch+json' \
+          --data "$patch" | jq -er '.metadata.generation')
+        for attempt in $(seq 1 36); do
+          status=$(rancher_api)
+          if jq -e --argjson generation "$generation" --argjson replicas "$replicas" --arg name "$WORKLOAD" --arg image "$IMAGE:$DATETAG" \
+            '.status.observedGeneration >= $generation and .status.updatedReplicas == $replicas and .status.availableReplicas == $replicas and .status.replicas == $replicas and any(.spec.template.spec.containers[]; .name == $name and .image == $image)' \
+            >/dev/null <<< "$status"; then
+            exit 0
+          fi
+          sleep 10
+        done
+        echo "Deployment $NAMESPACE/$WORKLOAD did not become ready" >&2
+        exit 1
